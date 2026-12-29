@@ -1,0 +1,24 @@
+{
+  "id": "rx-lsp",
+  "command": "rx-lsp",
+  "args": ["--stdio"],
+  "transport": "stdio",
+  "languages": [
+    "rust", "python", "javascript", "typescript", "c", "cpp", "go",
+    "java", "csharp", "php", "ruby", "swift", "kotlin", "bash", "lua",
+    "html", "css", "json"
+  ],
+  "aliases": {
+    "javascriptreact": "javascript",
+    "typescriptreact": "typescript",
+    "jsx": "javascript",
+    "tsx": "typescript",
+    "c++": "cpp",
+    "cs": "csharp",
+    "c#": "csharp",
+    "shellscript": "bash",
+    "sh": "bash",
+    "jsonc": "json",
+    "json5": "json"
+  }
+}
