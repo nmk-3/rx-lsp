@@ -24,6 +24,23 @@ pub const WORKSPACE_SEMANTIC_SUPPORTED: bool = cfg!(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ));
+// Linux UAPI fcntl flags: x86_64 uses asm-generic/fcntl.h, while arm64
+// overrides O_DIRECTORY and O_NOFOLLOW in asm/fcntl.h. Keep these values
+// shared by the three Linux-only open paths to prevent arch drift.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const O_DIRECTORY: i32 = 0o200000;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const O_DIRECTORY: i32 = 0o40000;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const O_NONBLOCK: i32 = 0o4000;
+
 pub const MAX_CODE: usize = 1024 * 1024;
 const MAX_DEPTH: usize = 32;
 const MAX_ROOTS: usize = 16;
@@ -1001,9 +1018,6 @@ impl Index {
             },
             path::Component,
         };
-        const O_NOFOLLOW: i32 = 0o400000;
-        const O_NONBLOCK: i32 = 0o4000;
-        const O_DIRECTORY: i32 = 0o200000;
         fn same_dir(a: &fs::Metadata, b: &fs::Metadata) -> bool {
             a.is_dir() && b.is_dir() && a.dev() == b.dev() && a.ino() == b.ino()
         }
@@ -1161,9 +1175,6 @@ impl Index {
             },
             path::Component,
         };
-        const O_NOFOLLOW: i32 = 0o400000;
-        const O_NONBLOCK: i32 = 0o4000;
-        const O_DIRECTORY: i32 = 0o200000;
         const MAX_DIRECTORY_ENTRIES: usize = 128;
         const MAX_PACKAGE_FILES: usize = 32;
         const FOREIGN: &[&str] = &[
@@ -1501,11 +1512,6 @@ impl Index {
             },
             path::Component,
         };
-        // Known Linux x86_64/aarch64 UAPI flags; deliberately unavailable on
-        // other targets rather than guessing their native open flags.
-        const O_NOFOLLOW: i32 = 0o400000;
-        const O_NONBLOCK: i32 = 0o4000;
-        const O_DIRECTORY: i32 = 0o200000;
         fn same_dir(a: &fs::Metadata, b: &fs::Metadata) -> bool {
             a.is_dir() && b.is_dir() && a.dev() == b.dev() && a.ino() == b.ino()
         }
@@ -1965,6 +1971,42 @@ mod tests {
         fs::write(dir.join("big.go"), vec![b'x'; MAX_CODE + 1]).unwrap();
         assert!(read_text(&dir.join("big.go")).is_none());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn semantic_native_open_flags_accept_ordinary_directory_and_file() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("rx-lsp-native-open-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("Cargo.toml");
+        fs::write(&path, "[workspace]\n").unwrap();
+
+        let opened_dir = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK)
+            .open(&dir)
+            .unwrap();
+        assert!(opened_dir.metadata().unwrap().is_dir());
+
+        let mut opened_file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+            .open(&path)
+            .unwrap();
+        let mut text = String::new();
+        opened_file.read_to_string(&mut text).unwrap();
+        assert!(opened_file.metadata().unwrap().is_file());
+        assert_eq!(text, "[workspace]\n");
+
+        drop(opened_file);
+        drop(opened_dir);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]
