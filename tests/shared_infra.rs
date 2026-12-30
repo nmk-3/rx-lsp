@@ -222,6 +222,10 @@ fn unsupported_workspace_root_does_not_claim_complete_global_index() {
         notification("exit", json!(null)),
     ]);
     assert_eq!(reply(&replies, 1)["error"]["code"], -32803);
+    let message = reply(&replies, 1)["error"]["message"].as_str().unwrap();
+    assert!(message.contains("索引が不完全"));
+    assert!(message.contains("再起動"));
+    assert!(!message.contains("ファイルが多すぎ"));
     assert_eq!(
         reply(&replies, 2)["result"]["changes"][uri]
             .as_array()

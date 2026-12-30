@@ -362,7 +362,7 @@ fn code_features_span_the_workspace() {
         ask("rename", "textDocument/rename", json!({"newName":"Square"})),
         ask("hover", "textDocument/hover", json!({})),
         ask("symbols", "workspace/symbol", json!({"query":"area"})),
-        ask("none", "textDocument/formatting", json!({})),
+        ask("none", "textDocument/rangeFormatting", json!({})),
         json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
             "textDocument":{"uri":main,"version":2},"contentChanges":[{"text":"package main\nfunc main() {"}]
         }}),
@@ -388,7 +388,10 @@ fn code_features_span_the_workspace() {
     assert!(hover.contains("func Area(side int) int"), "{hover}");
     assert!(hover.contains("Area of a square."), "{hover}");
     assert_eq!(reply("symbols")["result"].as_array().unwrap().len(), 1);
-    assert_eq!(reply("none")["error"]["code"], -32601);
+    assert_eq!(capabilities["documentRangeFormattingProvider"], true);
+    // Range formatting is now advertised. A missing document/range is
+    // invalid parameters, rather than a method that does not exist.
+    assert_eq!(reply("none")["error"]["code"], -32602);
     let last = replies
         .iter()
         .rfind(|m| m["method"] == "textDocument/publishDiagnostics")
@@ -719,4 +722,96 @@ fn bash_implicit_variable_names_are_not_rename_destinations() {
     let edits = ordinary["result"]["changes"][uri].as_array().unwrap();
     assert_eq!(edits.len(), 2);
     assert!(edits.iter().all(|e| e["newText"] == "other"));
+}
+
+#[test]
+fn character_class_escapes_are_whole_dialect_specific_range_atoms() {
+    let cases = [
+        ("python", r"[\000-\010]", false),
+        ("python", r"[\010-\000]", true),
+        ("python", r"[\000-\b]", false),
+        ("python", r"[\b-\000]", true),
+        ("python", r"[\08-\010]", true),
+        ("python", r"[\400-\401]", true),
+        ("python", r"[\7-\10]", false),
+        ("python", r"[\d-\010]", true),
+        ("python", r"[\000-\d]", true),
+        ("java", r"[\000-\010]", false),
+        ("java", r"[\010-\000]", true),
+        ("java", r"[\0-\010]", true),
+        ("java", r"[\01-\010]", false),
+        ("java", r"[\0400-\0777]", false),
+        ("java", r"[\040-\077]", false),
+        ("java", r"[\000-\b]", true),
+        ("java", r"[\000-\d]", true),
+        ("java", r"[\1-\010]", true),
+        ("java", r"[\08-\010]", true),
+        ("ruby", r"[\u{180b}-\u{180d}]", false),
+        ("ruby", r"[\u{180d}-\u{180b}]", true),
+        ("ruby", r"[\000-\b]", false),
+        ("ruby", r"[\b-\000]", true),
+        ("ruby", r"[\u{61 62}-c]", false),
+        ("ruby", r"[c-\u{61 62}]", true),
+        ("ruby", r"[\u{61 62}]", false),
+        ("ruby", r"[\u{}]", true),
+        ("ruby", r"[\u{110000}]", true),
+        ("ruby", r"[\u{d800}]", true),
+        ("ruby", r"[\400-\401]", true),
+        ("ruby", r"[\7-\10]", false),
+        ("ruby", r"[\8-\9]", false),
+        ("python", r"[\a-\010]", false),
+        ("python", r"[\010-\a]", true),
+        ("python", r"[\a-\b]", false),
+        ("python", r"[\b-\a]", true),
+        ("python", r"[\e-\040]", true),
+        ("java", r"[\a-\010]", false),
+        ("java", r"[\010-\a]", true),
+        ("java", r"[\e-\033]", false),
+        ("java", r"[\033-\e]", false),
+        ("java", r"[\e-\034]", false),
+        ("java", r"[\034-\e]", true),
+        ("ruby", r"[\a-\010]", false),
+        ("ruby", r"[\010-\a]", true),
+        ("ruby", r"[\a-\u{8}]", false),
+        ("ruby", r"[\u{8}-\a]", true),
+        ("ruby", r"[\e-\033]", false),
+        ("ruby", r"[\033-\e]", false),
+        ("ruby", r"[\e-\034]", false),
+        ("ruby", r"[\034-\e]", true),
+        ("ruby", r"[\e-\u{1C}]", false),
+        ("ruby", r"[\u{1C}-\e]", true),
+    ];
+    let mut messages = vec![
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{}}}),
+        json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+    ];
+    for (i, (lang, pattern, _)) in cases.iter().enumerate() {
+        let source = match *lang {
+            "python" => format!("import re\nre.compile(r\"{pattern}\")"),
+            "java" => format!("Pattern.compile(\"{}\");", pattern.replace('\\', "\\\\")),
+            "ruby" => format!("rx = /{pattern}/"),
+            _ => unreachable!(),
+        };
+        let ext = match *lang {
+            "python" => "py",
+            "java" => "java",
+            "ruby" => "rb",
+            _ => unreachable!(),
+        };
+        messages.push(json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+            "textDocument":{"uri":format!("file:///class-escape-{i}.{ext}"),"languageId":lang,"version":1,"text":source}
+        }}));
+    }
+    messages.push(json!({"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}));
+    messages.push(json!({"jsonrpc":"2.0","method":"exit"}));
+    let replies = exchange(&messages);
+    let diagnostics: Vec<_> = replies
+        .iter()
+        .filter(|m| m["method"] == "textDocument/publishDiagnostics")
+        .collect();
+    assert_eq!(diagnostics.len(), cases.len());
+    for ((lang, pattern, invalid), message) in cases.iter().zip(diagnostics) {
+        let items = message["params"]["diagnostics"].as_array().unwrap();
+        assert_eq!(!items.is_empty(), *invalid, "{lang} {pattern}: {message}");
+    }
 }
