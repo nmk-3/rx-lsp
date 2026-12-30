@@ -9,6 +9,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+REPO_FILES = ("LICENSE", "README.md", "editors/rx-lsp.json")
 PLATFORMS = {
     "linux-x86_64": "x86_64-unknown-linux-gnu",
     "linux-aarch64": "aarch64-unknown-linux-gnu",
@@ -40,6 +41,17 @@ def filename(platform):
 
 def command(*args):
     return subprocess.check_output(args, cwd=ROOT, encoding="utf-8").strip()
+
+
+def repo_bytes(path):
+    # Use committed blob bytes, not the working tree, whose line endings can
+    # differ across native runner checkouts (for example core.autocrlf=true).
+    # Git does not perform checkout filters for cat-file.
+    if path not in REPO_FILES:
+        raise ValueError(f"unexpected repository file: {path}")
+    return subprocess.check_output(
+        ["git", "cat-file", "blob", f"HEAD:{path}"], cwd=ROOT
+    )
 
 
 def put(z, name, data, executable=False):
@@ -82,8 +94,8 @@ def make(platform, binary, output):
                 "binary": name, "bytes": len(data), "sha256": sha(data)}
     with zipfile.ZipFile(archive, "x") as z:
         put(z, name, data, executable=True)
-        for path in ("LICENSE", "README.md", "editors/rx-lsp.json"):
-            put(z, path, (ROOT / path).read_bytes())
+        for path in REPO_FILES:
+            put(z, path, repo_bytes(path))
         licenses(z, target)
         put(z, "manifest.json", (json.dumps(manifest, indent=2) + "\n").encode())
     verify_one(platform, archive)
@@ -96,7 +108,7 @@ def verify_one(platform, archive):
                 "binary": name}
     with zipfile.ZipFile(archive) as z:
         names = z.namelist()
-        required = {name, "LICENSE", "README.md", "editors/rx-lsp.json", "manifest.json",
+        required = {name, *REPO_FILES, "manifest.json",
                     "licenses/rust/COPYRIGHT-library.html"}
         if (len(names) != len(set(names)) or not required <= set(names)
                 or any(n not in required and not re.fullmatch(r"licenses/[\w.+-]+/[\w.+-]+", n) for n in names)):
@@ -106,8 +118,9 @@ def verify_one(platform, archive):
         expected.update(bytes=len(binary), sha256=sha(binary))
         if not binary or manifest != expected or z.testzip() is not None:
             raise ValueError(f"invalid package: {archive}")
-        if z.read("LICENSE") != (ROOT / "LICENSE").read_bytes():
-            raise ValueError(f"license mismatch: {archive}")
+        for path in REPO_FILES:
+            if z.read(path) != repo_bytes(path):
+                raise ValueError(f"repository file mismatch ({path}): {archive}")
         if z.getinfo(name).external_attr >> 16 & 0o111 != 0o111:
             raise ValueError(f"executable mode missing: {archive}")
     return sha(archive.read_bytes())
