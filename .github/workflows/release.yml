@@ -1,0 +1,138 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: rx-lsp-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    name: Build and test (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: linux-x86_64, runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu, binary: rx-lsp}
+          - {platform: linux-aarch64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, binary: rx-lsp}
+          - {platform: macos-x86_64, runner: macos-15-intel, target: x86_64-apple-darwin, binary: rx-lsp}
+          - {platform: macos-aarch64, runner: macos-15, target: aarch64-apple-darwin, binary: rx-lsp}
+          - {platform: windows-x86_64, runner: windows-2025, target: x86_64-pc-windows-msvc, binary: rx-lsp.exe}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      PLATFORM: ${{ matrix.platform }}
+      BINARY: ${{ matrix.binary }}
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate version and tag
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            python scripts/release_package.py guard --tag "$GITHUB_REF_NAME"
+          else
+            python scripts/release_package.py guard
+          fi
+      - name: Select Rust stable and native target
+        run: |
+          rustup default stable
+          rustup component add rustfmt clippy rust-docs
+          rustup target add "$TARGET"
+          test "$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')" = "$TARGET"
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets --target "$TARGET" -- -D warnings
+      - run: cargo test --locked --all-targets --target "$TARGET"
+      - run: cargo build --locked --release --target "$TARGET"
+      - name: Native stdio smoke tests
+        run: |
+          python scripts/benchmark.py --smoke-only "target/$TARGET/release/$BINARY"
+          python scripts/code_smoke.py "target/$TARGET/release/$BINARY"
+      - name: Package
+        run: python scripts/release_package.py package "$PLATFORM" "target/$TARGET/release/$BINARY" release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rx-lsp-${{ matrix.platform }}
+          path: release/*.zip
+          if-no-files-found: error
+  verify:
+    name: Verify complete release assets
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rx-lsp-*
+          merge-multiple: true
+          path: release
+      - name: Verify platform archives and generate checksums
+        run: |
+          python -m unittest discover -s scripts -p test_release_package.py
+          python scripts/release_package.py collect release
+          python scripts/release_package.py verify release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-release
+          path: release/
+          if-no-files-found: error
+  publish:
+    name: Publish verified release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-release
+          path: release
+      - name: Verify exact release input
+        run: |
+          python scripts/release_package.py guard --tag "$TAG"
+          python scripts/release_package.py verify release
+      - name: Refuse an existing release and upload to a draft
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$(git rev-parse HEAD)"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > releases.json
+          python -c 'import json,os; assert not any(r["tag_name"] == os.environ["TAG"] for page in json.load(open("releases.json")) for r in page), "Release already exists; refusing overwrite"'
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "rx-lsp $TAG" --generate-notes release/*
+      - name: Verify uploaded assets before publication
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,tagName,assets > draft.json
+          python -c 'import json,os,pathlib; d=json.load(open("draft.json")); expected={p.name:p.stat().st_size for p in pathlib.Path("release").iterdir()}; actual={a["name"]:a["size"] for a in d["assets"]}; assert d["isDraft"] and d["tagName"]==os.environ["TAG"] and len(actual)==len(d["assets"]) and actual==expected, "Draft assets or metadata mismatch"'
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir uploaded
+          python scripts/release_package.py verify uploaded
+          python -c 'import pathlib; assert pathlib.Path("release/SHA256SUMS").read_bytes()==pathlib.Path("uploaded/SHA256SUMS").read_bytes(), "Uploaded archive identity mismatch"'
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$(git rev-parse HEAD)"
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false

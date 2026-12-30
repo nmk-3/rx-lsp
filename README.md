@@ -254,7 +254,13 @@ PATH="$PWD/target/release:$PATH" nvim --headless -u NONE -l tests/neovim.lua
 
 The [benchmark script](scripts/benchmark.py) first tests diagnostics, hover, edits, and document closure across 18 formats. It then repeats each language sample to 10,000 lines and alternately inserts and removes a space or newline in the middle of the document, 60 times per test. Timing is the median from notification to diagnostic response; peak RSS is process-level on Linux. Pass `--smoke-only` before the executable path to run only the communication tests.
 
-The [packaging helper](scripts/package.py) assembles distribution archives after five target builds are available. Validate the target platforms and include the necessary dependency, toolchain, and project license notices before distributing binaries. This repository does not automatically publish releases.
+The [packaging helper](scripts/package.py) assembles distribution archives after five target builds are available. Validate the target platforms and include the necessary dependency, toolchain, and project license notices before distributing binaries. That helper is independent of the native GitHub Release workflow below; it targets musl, macOS and Windows GNU binaries, unlike the native Release workflow.
+
+### Standalone GitHub Releases
+
+The normal CI workflow remains separate from distribution. Run the **Release** workflow manually from GitHub Actions to test distribution and download the verified artifacts without publishing. Once all checks pass, push a new stable tag matching both Cargo files (currently v1.0.0). The tag-triggered Release workflow builds, tests and runs native stdio smoke tests on five native runners, then creates five platform-specific ZIP archives plus SHA256SUMS. Linux x86-64 and ARM64 are GNU/glibc builds on Ubuntu 24.04 (not portable musl builds); use a compatible glibc system. Windows x86-64 uses MSVC, and macOS has separate Intel and Apple Silicon builds. The archive contains the native executable, project and dependency notices, editor configuration and a manifest with the exact target and executable SHA-256. Extract the matching archive and configure the executable path in your editor. Linux/macOS ZIP extraction should preserve executable permissions, or use chmod +x rx-lsp if necessary.
+
+The workflow only publishes after every matrix entry passes and the complete checksums and uploaded draft assets are verified. It does not create tags or replace existing releases. A failed upload or verification can leave a draft for manual investigation. Manual runs never publish. Native runner tests do not establish support for every OS version or hardware configuration. The initial native distribution workflow must still pass hosted verification.
 
 ## License and dependencies
 
