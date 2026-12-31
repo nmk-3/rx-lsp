@@ -815,3 +815,208 @@ fn character_class_escapes_are_whole_dialect_specific_range_atoms() {
         assert_eq!(!items.is_empty(), *invalid, "{lang} {pattern}: {message}");
     }
 }
+
+#[test]
+fn completion_prefers_exact_then_prefix_then_fuzzy_in_same_scope() {
+    let uri = "file:///ranked-completion.js";
+    let text = "function work() {\n  const a_l_p_h = 1;\n  const alphabet = 2;\n  const AlphaBeta = 3;\n  const alph = 4;\n  return alph;\n}\n";
+    let replies = exchange(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}),
+        json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"javascript","version":1,"text":text}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":uri},"position":{"line":5,"character":13}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    let items = replies.iter().find(|r| r["id"] == 2).unwrap()["result"]["items"]
+        .as_array()
+        .unwrap();
+    let selected = ["alph", "alphabet", "AlphaBeta", "a_l_p_h"];
+    let mut ranks = selected
+        .iter()
+        .map(|name| {
+            let item = items
+                .iter()
+                .find(|i| i["label"] == *name)
+                .unwrap_or_else(|| panic!("missing {name}: {items:?}"));
+            (item["sortText"].as_str().unwrap(), *name)
+        })
+        .collect::<Vec<_>>();
+    ranks.sort_unstable();
+    assert_eq!(
+        ranks.into_iter().map(|(_, name)| name).collect::<Vec<_>>(),
+        selected
+    );
+    let returned = items
+        .iter()
+        .filter_map(|item| item["label"].as_str())
+        .filter(|name| selected.contains(name))
+        .collect::<Vec<_>>();
+    assert_eq!(returned, selected);
+}
+
+#[test]
+fn completion_insert_replace_negotiation_and_utf16_positions() {
+    let uri = "file:///completion-edit.js";
+    let prefix = "const value = '🦀' + alph";
+    let text = format!("const alphabet = 1;\r\n{prefix}x;\r\n");
+    let col = prefix.encode_utf16().count();
+    let start = col - 4;
+    let range = |a, b| json!({"start":{"line":1,"character":a},"end":{"line":1,"character":b}});
+    for negotiated in [false, true] {
+        let request = |id, line, character| json!({"jsonrpc":"2.0","id":id,"method":"textDocument/completion","params":{"textDocument":{"uri":uri},"position":{"line":line,"character":character}}});
+        let replies = exchange(&[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"textDocument":{"completion":{"completionItem":{"insertReplaceSupport":negotiated}}}}}}),
+            json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+            json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"javascript","version":1,"text":text}}}),
+            request(2, 1, col),
+            request(3, 1, 16), // second half of the crab's UTF-16 surrogate pair
+            request(4, 1, col + 50),
+            request(5, 100, 0),
+            json!({"jsonrpc":"2.0","id":6,"method":"shutdown"}),
+            json!({"jsonrpc":"2.0","method":"exit"}),
+        ]);
+        let result = |id| replies.iter().find(|r| r["id"] == id).unwrap();
+        let items = result(2)["result"]["items"].as_array().unwrap();
+        let item = items
+            .iter()
+            .find(|item| item["label"] == "alphabet")
+            .unwrap();
+        let expected = if negotiated {
+            json!({"newText":"alphabet","insert":range(start,col),"replace":range(start,col+1)})
+        } else {
+            json!({"newText":"alphabet","range":range(start,col)})
+        };
+        assert_eq!(item["textEdit"], expected);
+        for id in 3..=5 {
+            assert_eq!(result(id)["error"]["code"], -32602, "{}", result(id));
+        }
+    }
+}
+
+#[test]
+fn completion_cap_keeps_late_exact_and_prefix_in_same_scope() {
+    let uri = "file:///rank-cap.js";
+    let mut text = String::from("function work() {\n");
+    for i in 0..320 {
+        text.push_str(&format!("  const a_l_p_h_{i:03} = 1;\n"));
+    }
+    text.push_str("  const alphabet = 2;\n  const alph = 3;\n  return alph;\n}\n");
+    let replies = exchange(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}),
+        json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"javascript","version":1,"text":text}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":uri},"position":{"line":323,"character":13}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    let result = &replies.iter().find(|r| r["id"] == 2).unwrap()["result"];
+    assert_eq!(result["isIncomplete"], true);
+    let items = result["items"].as_array().unwrap();
+    assert_eq!(items.len(), 300);
+    assert_eq!(items[0]["label"], "alph");
+    assert_eq!(items[1]["label"], "alphabet");
+    assert_eq!(items[2]["label"], "a_l_p_h_000");
+    assert_eq!(items[299]["label"], "a_l_p_h_297");
+    for pair in items.windows(2) {
+        assert!(pair[0]["sortText"].as_str() < pair[1]["sortText"].as_str());
+    }
+}
+
+#[test]
+fn completion_cap_keeps_scope_priority_and_shadowed_name_metadata() {
+    let uri = "file:///rank-scope.ts";
+    let mut text = String::from("const alph: string = 'outer';\nfunction work() {\n");
+    for i in 0..320 {
+        text.push_str(&format!("  const a_l_p_h_{i:03} = 1;\n"));
+    }
+    text.push_str("  const alphabet = 2;\n  const alph: number = 3;\n  return alph;\n}\n");
+    let replies = exchange(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}),
+        json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"typescript","version":1,"text":text}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":uri},"position":{"line":324,"character":13}}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":text.replace("  const alph: number = 3;\n","")}]}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{"textDocument":{"uri":uri},"position":{"line":323,"character":13}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    let result = |id| &replies.iter().find(|r| r["id"] == id).unwrap()["result"];
+    let items = result(2)["items"].as_array().unwrap();
+    assert_eq!(items.len(), 300);
+    let exact: Vec<_> = items.iter().filter(|c| c["label"] == "alph").collect();
+    assert_eq!(exact.len(), 1);
+    assert_eq!(exact[0]["detail"], "number");
+    let items = result(3)["items"].as_array().unwrap();
+    assert_eq!(items.len(), 300);
+    assert_eq!(items[0]["label"], "alphabet");
+    assert!(
+        !items.iter().any(|c| c["label"] == "alph"),
+        "outer exact match must not displace visible local candidates"
+    );
+}
+
+#[test]
+fn completion_without_query_preserves_enum_declaration_order() {
+    let uri = "file:///rank-empty.cpp";
+    let text = "enum class Color { Red, Green };\nColor c = Color::;\n";
+    let replies = exchange(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}),
+        json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"cpp","version":1,"text":text}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":uri},"position":{"line":1,"character":17}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    let result = &replies.iter().find(|r| r["id"] == 2).unwrap()["result"];
+    let items = result["items"].as_array().unwrap();
+    let enum_items: Vec<_> = items
+        .iter()
+        .filter(|i| matches!(i["label"].as_str(), Some("Red" | "Green")))
+        .collect();
+    assert_eq!(
+        enum_items
+            .iter()
+            .map(|i| i["label"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["Red", "Green"]
+    );
+    assert_eq!(enum_items[0]["sortText"], "1Red");
+    assert_eq!(enum_items[1]["sortText"], "1Green");
+}
+
+#[test]
+fn completion_cap_does_not_revive_outer_name_after_local_type_rank_inversion() {
+    let uri = "file:///rank-local-class.java";
+    let prefix = "class Outer {\n  void work() {\n    final String alph = \"outer\";\n    class Local {\n      int alph = 1;\n      int inner() {\n";
+    let suffix = "        return alph;\n      }\n    }\n  }\n}\n";
+    let plain = format!("{prefix}{suffix}");
+    let mut full = prefix.to_owned();
+    for i in 0..320 {
+        full.push_str(&format!("        int a_l_p_h_{i:03} = 1;\n"));
+    }
+    full.push_str(suffix);
+    let replies = exchange(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}),
+        json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"java","version":1,"text":plain}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":uri},"position":{"line":6,"character":19}}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":full}]}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{"textDocument":{"uri":uri},"position":{"line":326,"character":19}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    let items = |id| {
+        replies.iter().find(|r| r["id"] == id).unwrap()["result"]["items"]
+            .as_array()
+            .unwrap()
+    };
+    let small = items(2).iter().find(|c| c["label"] == "alph").unwrap();
+    assert_eq!(small["detail"], "int");
+    let large = items(3);
+    assert_eq!(large.len(), 300);
+    assert!(
+        !large.iter().any(|c| c["label"] == "alph"),
+        "dropped local field must not revive as its same-name outer value: {large:?}"
+    );
+}

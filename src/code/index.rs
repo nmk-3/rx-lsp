@@ -1,6 +1,8 @@
 //! Declarations of every source file in the workspace, and path handling.
 use super::{
-    analyze, language_of,
+    analyze,
+    kotlin_origin::{self, KotlinReturn, KotlinWitnesses},
+    language_of,
     model::{File, Import, Kind, ScopeKind, Symbol, Tk},
 };
 use crate::scan::Lang;
@@ -353,6 +355,8 @@ pub struct Entry {
     pub imports: Vec<Symbol>,
     pub rust_imports: Vec<(Box<str>, Box<str>, Import)>,
     pub hidden: Vec<Symbol>,
+    // Sparse, open-buffer-only exact Kotlin return identities.
+    kotlin_witnesses: Option<Box<KotlinWitnesses>>,
     // Change detection, not authorization; actual edits are still client-side.
     pub stamp: u64,
     // A conservative input-size budget plus a distinct declaration budget;
@@ -375,7 +379,17 @@ impl Entry {
             + self.imports.len()
             + self.rust_imports.len()
             + self.hidden.len()
+            + self.kotlin_witnesses.as_ref().map_or(0, |w| w.items())
     }
+    /// Membership of a public-default direct member in this exact open
+    /// source's witnessed nominal declarations. Caller holds the same
+    /// immutable complete index used to prove the foreign return identity.
+    pub(super) fn witnessed_kotlin_member(&self, at: super::model::Span) -> bool {
+        self.kotlin_witnesses
+            .as_ref()
+            .is_some_and(|w| w.members.binary_search(&at).is_ok())
+    }
+
     pub fn new(source: &Source) -> Self {
         let f = &source.file;
         let outer = |s: &Symbol| {
@@ -437,6 +451,7 @@ impl Entry {
                 .filter_map(|s| Some((s.container.clone(), s.name.clone(), s.import.clone()?)))
                 .collect(),
             globs: f.globs.clone(),
+            kotlin_witnesses: None,
             stamp: text_stamp(&source.text),
             source_bytes: source.text.len(),
         }
@@ -1663,7 +1678,34 @@ impl Index {
     }
     pub fn put(&mut self, source: &Source) {
         self.note_open(&source.key);
-        self.insert(source.key.clone(), Entry::new(source));
+        let mut entry = Entry::new(source);
+        entry.kotlin_witnesses = kotlin_origin::witnesses(source);
+        self.insert(source.key.clone(), entry);
+    }
+
+    /// A return witness belongs only to a current analyzed open buffer.
+    /// Invalidation removes the indexed entry before any deferred update;
+    /// closing/re-reading a file installs an entry without this evidence.
+    pub(super) fn current_kotlin_return(
+        &self,
+        k: &str,
+        callable: super::model::Span,
+    ) -> Option<KotlinReturn> {
+        if !self.complete_for_semantic() || !self.open.contains(k) {
+            return None;
+        }
+        let e = self.entries.get(k)?;
+        if e.lang != Lang::Kotlin || key(&e.uri) != k {
+            return None;
+        }
+        let mut found = e
+            .kotlin_witnesses
+            .as_ref()?
+            .returns
+            .iter()
+            .filter(|p| p.callable == callable);
+        let proof = *found.next()?;
+        found.next().is_none().then_some(proof)
     }
     /// Re-read a file that changed on disk or is no longer open.
     pub fn refresh(&mut self, uri: &str, closed: bool) {
